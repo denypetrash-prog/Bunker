@@ -1932,6 +1932,16 @@ h1 em { color: var(--orange); font-style: normal; }
   color: var(--ink);
 }
 .player-card.selected .card-vote { background: #c84b31; }
+/* Виключені та результат: позначено одразу, кліки нічого не міняють */
+.player-card.eliminated .card-vote,
+.player-card.result .card-vote { opacity: 1; cursor: default; }
+.card-vote:disabled { cursor: default; }
+.player-card.result { cursor: default; }
+.player-card.result:hover {
+  transform: none;
+  border-color: var(--line);
+  box-shadow: none;
+}
 
 /* Action card modal */
 .action-card-modal { width: min(520px, calc(100vw - 32px)); text-align: left; padding: 24px; }

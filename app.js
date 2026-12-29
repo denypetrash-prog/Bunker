@@ -1950,6 +1950,13 @@ function firstAliveIndex() {
 
 function setPhase(nextPhase, opts = {}) {
   phase = nextPhase;
+  // Голоси й вибір живуть тільки у фазі голосування: новий раунд, початок
+  // голосування та результат починаються з чистого лічильника «Stimmen».
+  if (!opts.keep) {
+    votes = {};
+    selectedIds = [];
+    voteTurnIndex = 0;
+  }
   if (phase === 0 && !opts.keep) {
     currentPlayerIndex = firstAliveIndex();
     pendingCardId = null;
@@ -1958,6 +1965,7 @@ function setPhase(nextPhase, opts = {}) {
     currentEvent = Math.random() < (gameSettings.eventChance ?? 0.35)
       ? randomItem(modeCfg.events)
       : randomItem(bunkerEvents);
+    gameStats.events++; // подія раунду теж рахується (раніше рахувались тільки аварії → «Ereignisse 0»)
     currentEnvironment = rollEnvironment();
     bigEventActive = Math.random() < gameSettings.accidentChance ? randomItem(modeCfg.accidents) : null;
     if (bigEventActive) {
@@ -2029,10 +2037,21 @@ function rollEnvironment() {
   };
 }
 
+// Єдине джерело правди для лічильників: усе рахується зі стану гравців,
+// а не з окремих змінних, які розходились між собою.
+function updateGameCounters() {
+  const alive = players.filter((p) => !p.eliminated).length;
+  const eliminated = players.length - alive;
+  gameStats.eliminations = eliminated;
+  setText("#envAlive", `${alive} / ${players.length}`);
+  setText("#statAliveCount", alive);
+  setText("#survivorCount", alive);
+  setText("#statEliminatedCount", eliminated);
+  setText("#statVotedCount", phase === 1 ? Object.keys(votes).length : 0);
+}
+
 function updateEnvPanel() {
   if (!currentEnvironment) currentEnvironment = rollEnvironment();
-  const alive = players.filter((p) => !p.eliminated).length;
-  const total = players.length;
   const { radiation: rad, temperature: temp, air, bio } = currentEnvironment;
   const months = Math.max(1, 18 - Math.floor(round / 2));
   setText("#envRadiation", `${Number(rad.toFixed(1))} ${t("radiationUnit")}`);
@@ -2046,9 +2065,7 @@ function updateEnvPanel() {
   setText("#envTime", `${h}:${m}:${s}`);
   setText("#envForecast", tFormat("monthsCount", { months }));
   setText("#statForecast", tFormat("monthsShort", { months }));
-  setText("#envAlive", `${alive} / ${total}`);
-  setText("#statAliveCount", alive);
-  setText("#survivorCount", alive);
+  updateGameCounters();
   setLevel($("#envBio"), bio, 35, 65);
   setLevel($("#envTemperature"), Math.abs(temp - 18), 25, 35);
   setLevel($("#envRadiation"), rad, 18, 25);
@@ -2206,10 +2223,11 @@ function revealPendingCard() {
 }
 
 function playerCardHtml(player, index, { vote = false } = {}) {
-  const selected = selectedIds.includes(player.id);
   const eliminated = player.eliminated;
+  const result = phase === 2; // результат зафіксовано — плитки не клікабельні
+  const selected = !eliminated && !result && selectedIds.includes(player.id);
   const hide = player._hidden;
-  const mark = vote ? (selected ? "✓" : "○") : (selected ? "×" : "+");
+  const mark = eliminated ? "✕" : result ? "✓" : vote ? (selected ? "✓" : "○") : (selected ? "×" : "+");
   const num = eliminated ? t("observer") : `№${String(index + 1).padStart(2, "0")}`;
   const val = (category, value) => {
     if (hide) return "???";
@@ -2221,8 +2239,8 @@ function playerCardHtml(player, index, { vote = false } = {}) {
     ? (player.photo || genderAvatarPath(sexForName(player.name) || player.sex))
     : null;
   return `
-    <article class="player-card ${vote ? "vote-card" : ""} ${selected ? "selected" : ""} ${eliminated ? "eliminated" : ""} ${phase === 1 ? "voting" : ""}" data-id="${player.id}" style="--player-accent:${esc(player.color)}">
-      <button class="card-vote" type="button" aria-label="${esc(t(vote ? "voteConfirm" : "phase1"))} ${esc(player.name)}" aria-pressed="${selected}">${mark}</button>
+    <article class="player-card ${vote ? "vote-card" : ""} ${selected ? "selected" : ""} ${eliminated ? "eliminated" : ""} ${result ? "result" : ""} ${phase === 1 ? "voting" : ""}" data-id="${player.id}" style="--player-accent:${esc(player.color)}">
+      <button class="card-vote" type="button" ${eliminated || result ? "disabled" : ""} aria-label="${esc(t(vote ? "voteConfirm" : "phase1"))} ${esc(player.name)}" aria-pressed="${selected}">${mark}</button>
       <div class="card-top"><div class="avatar ${avatarPhoto ? "has-photo" : ""}" style="--avatar:${esc(player.color)}">${avatarPhoto ? `<img src="${esc(avatarPhoto)}" alt="" />` : esc(player.name.charAt(0))}</div></div>
       <div class="card-info">
         <div class="card-name"><span>${esc(player.name)}</span><small class="card-number">${num}</small></div>
@@ -2237,10 +2255,13 @@ function playerCardHtml(player, index, { vote = false } = {}) {
 }
 
 function bindPlayerCards(container) {
+  if (phase === 2) return; // результат: кліки по плитках нічого не міняють
   container.querySelectorAll(".player-card").forEach((card) => {
     card.addEventListener("click", (event) => {
       const id = Number(card.dataset.id);
-      if (event.target.closest(".card-vote") || container.id === "voteGrid") toggleSelection(id);
+      const voting = event.target.closest(".card-vote") || container.id === "voteGrid";
+      if (voting && players[id]?.eliminated) return; // виключених не можна вибирати
+      if (voting) toggleSelection(id);
       else openPlayerModal(id);
     });
   });
@@ -2259,20 +2280,18 @@ function renderPlayers() {
 }
 
 // Виправлено: раніше писало у #playerGrid, хоча екран голосування — окремий (#voteGrid)
+// Виключені лишаються видимими (сірі, «BEOBACHTER», кнопка disabled), а не зникають.
 function renderVoteGrid() {
   const grid = $("#voteGrid");
   if (!grid) return;
-  replaceGridMarkup(grid, players
-    .map((p, i) => ({ p, i }))
-    .filter(({ p }) => !p.eliminated)
-    .map(({ p, i }) => playerCardHtml(p, i, { vote: true }))
-    .join(""));
-  setText("#statVotedCount", selectedIds.length);
+  replaceGridMarkup(grid, players.map((p, i) => playerCardHtml(p, i, { vote: true })).join(""));
+  updateGameCounters();
   bindPlayerCards(grid);
 }
 
 function toggleSelection(id) {
   if (!players[id] || players[id].eliminated) return;
+  if (phase === 2) return; // результат зафіксовано, вибір уже не міняється
   if (phase === 1) {
     selectedIds = [id];
     votes[voteTurnIndex] = id;
@@ -2280,13 +2299,10 @@ function toggleSelection(id) {
     const capacity = Number($("#bunkerSize")?.value || 0);
     if (selectedIds.includes(id)) selectedIds = selectedIds.filter((s) => s !== id);
     else if (selectedIds.length < capacity) selectedIds.push(id);
-    // Раніше це перезаписувало лічильники й у фазі голосування
-    setText("#survivorCount", selectedIds.length);
-    setText("#envAlive", `${selectedIds.length} / ${players.length}`);
-    setText("#statAliveCount", selectedIds.length);
   }
   renderPlayers();
   if ($("#voteView")?.classList.contains("active")) renderVoteGrid();
+  updateGameCounters();
 }
 
 function openPlayerModal(id) {
@@ -2381,20 +2397,22 @@ function closeVoteView() {
 
 function resolveVote() {
   const counts = {};
-  Object.values(votes).forEach((targetId) => { counts[targetId] = (counts[targetId] || 0) + 1; });
+  // Голоси за вже виключених (напр. зі старого сейву) не рахуються.
+  Object.values(votes).forEach((targetId) => {
+    if (players[targetId] && !players[targetId].eliminated) counts[targetId] = (counts[targetId] || 0) + 1;
+  });
   if (Object.keys(counts).length === 0) {
     setPhase(2);
     setText("#phaseTitle", t("noVotesCast"));
     return;
   }
-  gameStats.votes += Object.keys(votes).length;
+  gameStats.votes += Object.values(counts).reduce((sum, n) => sum + n, 0);
   const leaders = Object.entries(counts).sort((a, b) => b[1] - a[1]);
   const topCount = leaders[0][1];
   const tied = leaders.filter((item) => item[1] === topCount).map((item) => Number(item[0]));
   const target = players[tied[Math.floor(Math.random() * tied.length)]];
   players.forEach((p) => { if (!p.eliminated) p.roundSurvived = round; });
-  target.eliminated = true;
-  gameStats.eliminations++;
+  target.eliminated = true; // лічильник «Ausgeschlossen» перерахує updateGameCounters у setPhase
   addLog(t("logEliminated"), `${target.name} (раунд ${round})`);
   playSound("lose");
   if (gameMode === "online") addChatMessage(t("system"), tFormat("playerEliminated", { name: target.name }));
@@ -2407,12 +2425,13 @@ function resolveVote() {
 
 function renderEndSummary() {
   if (!endSummary) return;
-  const { finalCount, survivors, chronicle } = endSummary;
-  setText("#endTitle", finalCount === survivors.length ? t("groupReachedSurface") : t("survivalByCompromise"));
-  setText("#endText", tFormat("endForecast", { alive: finalCount, total: survivors.length }));
+  const { survivors, chronicle } = endSummary;
+  setText("#endTitle", t("groupReachedSurface"));
+  // Прогноз і відсоток — від усіх гравців: 2 вцілілих з 5 = «2 von 5», 40%.
+  setText("#endText", tFormat("endForecast", { alive: survivors.length, total: players.length }));
   setText("#statRounds", round);
   setText("#statEvents", gameStats.events);
-  setText("#statSurvivalRate", Math.round((finalCount / Math.max(1, players.length)) * 100) + "%");
+  setText("#statSurvivalRate", Math.round((survivors.length / Math.max(1, players.length)) * 100) + "%");
   if ($("#endSurvivors")) {
     $("#endSurvivors").innerHTML = survivors.map((player) => `
       <div class="survivor-mini">
@@ -2430,7 +2449,7 @@ function renderEndSummary() {
 function finishGame() {
   clearInterval(timerId);
   setText("#roomStatus", t("gameFinished"));
-  const survivors = selectedIds.map((id) => players[id]).filter(Boolean);
+  const survivors = selectedIds.map((id) => players[id]).filter((p) => p && !p.eliminated);
   const hasEngineer = survivors.some((p) => /інженер|електромонтер|слюсар|електрик/i.test(p.profession));
   const hasMedic = survivors.some((p) => /фельдшер|фізіотерапевт|терапевт|хірург/i.test(p.profession));
   const hasAgronomist = survivors.some((p) => /агроном/i.test(p.profession));
@@ -2441,10 +2460,12 @@ function finishGame() {
     { month: "16", text: "Розрахунок калорій запобіг дефіциту." },
     { month: "18", text: hasAgronomist ? "Гермодвері відкрито. Теплицю закладено." : "Група вийшла назовні." }
   ];
-  const finalCount = Math.max(1, survivors.length - (hasEngineer && hasMedic && hasAgronomist ? 0 : 1));
-  endSummary = { finalCount, survivors, chronicle };
+  // Раніше тут віднімався «фантомний» вцілілий без усіх трьох професій,
+  // через що фінал показував «1 von 2» і 20% замість реальних 2 з 5 = 40%.
+  endSummary = { survivors, chronicle };
+  updateGameCounters();
   renderEndSummary();
-  playSound(finalCount === survivors.length ? "win" : "lose");
+  playSound("win");
   switchView("endView");
 }
 
@@ -2540,6 +2561,12 @@ function loadGameState() {
     currentEnvironment = state.currentEnvironment || null;
     modalPlayerId = state.modalPlayerId ?? null;
     gameStats = state.gameStats || { rounds: 0, events: 0, votes: 0, eliminations: 0 };
+    // Старі сейви могли тримати вибір/голоси за виключених і «events: 0».
+    selectedIds = selectedIds.filter((id) => players[id] && !players[id].eliminated);
+    votes = Object.fromEntries(Object.entries(votes).filter(([, id]) => players[id] && !players[id].eliminated));
+    if (phase !== 1) { votes = {}; selectedIds = []; voteTurnIndex = 0; }
+    gameStats.events = Math.max(gameStats.events || 0, round);
+    gameStats.eliminations = players.filter((p) => p.eliminated).length;
     currentModeId = GAME_MODES[state.currentModeId] ? state.currentModeId : "nuclear";
     scenarioIndex = state.scenarioIndex || 0;
     gameSettings = state.gameSettings || { accidentChance: 0.35, eventChance: 0.35, actionCardCount: 6, difficulty: "normal" };
@@ -3234,6 +3261,7 @@ on("#navLog", "click", () => { renderLog(); $("#logBackdrop").hidden = false; })
 on("#navSave", "click", () => { saveGameState(); playSound("click"); alert(t("gameSavedAlert")); });
 on("#navEditor", "click", () => { renderEditorList(); $("#editorBackdrop").hidden = false; });
 on("#navStats", "click", () => {
+  updateGameCounters();
   const alive = players.filter((p) => !p.eliminated).length;
   const s = computeEndStats();
   const months = Math.max(1, 18 - Math.floor(round / 2));
